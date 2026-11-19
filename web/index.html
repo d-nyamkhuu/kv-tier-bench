@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KV Cache Studio · Interactive Isometric Tier Simulator</title>
+  <meta name="description" content="Interactive isometric drag-and-drop KV cache study simulator: explore token capacity, multi-tier cascading spillover, eviction limits, and theoretical cache read latency across GPUs, RAM, NVMe, InfiniBand, and NVLink 72.">
+  <link rel="icon" type="image/svg+xml" href="./layers.svg">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./js/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-main">
+      <div class="topbar-left">
+        <a class="brand" href="./" title="KV Cache Studio">
+          <img src="./layers.svg" width="24" height="24" alt="">
+          <span>KV Cache Studio</span>
+        </a>
+        <div class="divider"></div>
+        <div class="model-picker">
+          <label class="sr-only" for="model-select">LLM Model</label>
+          <select id="model-select" aria-label="LLM architecture"></select>
+          <div class="seg-toggle" role="group" aria-label="Model weight and KV cache precision">
+            <button type="button" id="prec-bf16" data-prec="bf16" aria-pressed="true">BF16</button>
+            <button type="button" id="prec-fp8" data-prec="fp8" aria-pressed="false">FP8</button>
+            <button type="button" id="prec-fp4" data-prec="fp4" aria-pressed="false">FP4</button>
+          </div>
+          <span id="kv-bpt-badge" class="mono-pill" title="Theoretical KV cache footprint per token">—</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="transport" role="group" aria-label="Simulation playback controls">
+          <button type="button" id="btn-play" class="btn-primary" title="Play or pause simulation">Pause</button>
+          <button type="button" id="btn-step" class="btn-ghost" title="Advance one request">+1</button>
+          <select id="speed-select" aria-label="Simulation speed" title="Simulation speed multiplier">
+            <option value="1">1×</option>
+            <option value="5">5×</option>
+            <option value="15" selected>15×</option>
+            <option value="50">50×</option>
+            <option value="150">150×</option>
+          </select>
+          <button type="button" id="btn-ff" class="btn-ghost" title="Fast-forward 5 simulated minutes">+5m</button>
+          <button type="button" id="btn-reset" class="btn-ghost" title="Clear caches and restart clock">Reset</button>
+          <span id="sim-clock" class="sim-clock" title="Simulated elapsed time">00:00</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="topbar-scenarios">
+      <span class="scenarios-label">Guided Scenarios</span>
+      <nav id="scenario-bar" class="scenario-bar" aria-label="Guided study scenarios"></nav>
+    </div>
+  </header>
+
+  <main class="studio">
+    <!-- Left Hardware & Fabric Palette -->
+    <aside class="palette" aria-label="Draggable hardware palette">
+      <div class="palette-head">
+        <h2>Hardware Blocks</h2>
+        <p>Drag onto canvas or click to add</p>
+      </div>
+      <div id="palette-list" class="palette-scroll"></div>
+    </aside>
+
+    <!-- Center Interactive Isometric Canvas -->
+    <section class="stage" aria-label="Isometric cluster builder canvas">
+      <div id="study-banner" class="study-banner" role="status" aria-live="polite">
+        <span id="study-banner-tag" class="banner-tag">Study Tip</span>
+        <span id="study-banner-text"></span>
+        <button type="button" id="study-banner-action" class="banner-action" hidden></button>
+      </div>
+
+      <svg id="iso-canvas" class="iso-canvas" role="application" aria-label="Interactive isometric cluster diagram. Drag hardware blocks here or click any node to inspect."></svg>
+
+      <!-- Floating Contextual Inspector Popover -->
+      <div id="inspector" class="inspector" hidden role="dialog" aria-label="Component inspector"></div>
+
+      <!-- Canvas Bottom Controls & Legend -->
+      <div class="stage-footer">
+        <div class="zoom-controls" role="group" aria-label="Canvas zoom controls">
+          <button type="button" id="btn-zoom-out" title="Zoom out">−</button>
+          <button type="button" id="btn-zoom-fit" title="Fit cluster to view">Fit</button>
+          <button type="button" id="btn-zoom-in" title="Zoom in">+</button>
+        </div>
+        <div class="canvas-legend" aria-label="Cache tier colors">
+          <span><i style="background:#2563eb"></i>GPU HBM</span>
+          <span><i style="background:#059669"></i>NVL72</span>
+          <span><i style="background:#0d9488"></i>Host RAM</span>
+          <span><i style="background:#7c3aed"></i>Peer Fabric</span>
+          <span><i style="background:#d97706"></i>NVMe</span>
+          <span><i style="background:#4f46e5"></i>Shared</span>
+          <span><i style="background:#dc2626"></i>Evicted</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Metrics, Workload & Study Drawer -->
+    <aside class="metrics-rail" aria-label="Live metrics and workload conditions">
+      <!-- KPI 1: KV Cache Token Capacity -->
+      <section class="panel-card">
+        <div class="card-head">
+          <h2>KV Cache Capacity</h2>
+          <span id="placement-badge" class="soft-badge">—</span>
+        </div>
+        <div class="kpi-row">
+          <div>
+            <strong id="kpi-total-tokens" class="kpi-value">—</strong>
+            <span class="kpi-unit">tokens total</span>
+          </div>
+          <div class="kpi-sub-right">
+            <span id="kpi-total-gb" class="mono-strong">—</span>
+            <span id="kpi-fill-pct" class="muted-small">0% full</span>
+          </div>
+        </div>
+        <div id="cap-stack-bar" class="stack-bar" aria-hidden="true"></div>
+        <div id="tier-cap-rows" class="tier-list"></div>
+      </section>
+
+      <!-- KPI 2: Average Cache Read Time & Hits -->
+      <section class="panel-card">
+        <div class="card-head">
+          <h2>Avg Cache Read Time</h2>
+          <span id="kpi-hit-rate" class="soft-badge">—</span>
+        </div>
+        <div class="kpi-row">
+          <div>
+            <strong id="kpi-read-ms" class="kpi-value">—</strong>
+            <span class="kpi-unit">cache hits (30m rolling)</span>
+          </div>
+          <div class="kpi-sub-right">
+            <span id="kpi-eff-ms" class="mono-strong">—</span>
+            <span class="muted-small">incl. GPU queue + recompute on misses</span>
+          </div>
+        </div>
+        <div id="hit-stack-bar" class="stack-bar" aria-hidden="true"></div>
+        <div id="tier-hit-rows" class="tier-hit-list"></div>
+        <div id="sys-explain-strip" class="info-strip" hidden></div>
+        <div id="evict-strip" class="evict-strip" hidden>
+          <span class="evict-dot"></span>
+          <span id="evict-summary">0 tokens evicted</span>
+        </div>
+        <div id="gpu-strip" class="gpu-strip" title="Offered GPU work (prefill + decode) per GPU-second over the last 5 simulated minutes, and the GPU work already queued right now">
+          <span class="gpu-dot"></span>
+          <span id="gpu-summary">GPU load —</span>
+        </div>
+      </section>
+
+      <!-- 4 Minimal Workload Conditions -->
+      <section class="panel-card">
+        <div class="card-head">
+          <h2>Traffic Conditions</h2>
+          <div class="seg-toggle small" role="group" aria-label="Multi-node request routing">
+            <button type="button" id="route-rr" data-route="round-robin" aria-pressed="true" title="Distribute turns across nodes (exercises network fabric)">Round-Robin</button>
+            <button type="button" id="route-cache" data-route="cache-aware" aria-pressed="false" title="Prefer the prefix's home node while free; spill to a free peer over the fabric when overloaded">Cache-Aware</button>
+          </div>
+        </div>
+        <div class="sliders">
+          <div class="slider-row">
+            <div class="slider-head">
+              <label for="sl-rate">Request rate</label>
+              <output id="out-rate" for="sl-rate">180 req/min</output>
+            </div>
+            <input id="sl-rate" type="range" min="10" max="800" step="10" value="180">
+          </div>
+          <div class="slider-row">
+            <div class="slider-head">
+              <label for="sl-turns">Avg turns per chat</label>
+              <output id="out-turns" for="sl-turns">6 turns</output>
+            </div>
+            <input id="sl-turns" type="range" min="1" max="20" step="1" value="6">
+          </div>
+          <div class="slider-row">
+            <div class="slider-head">
+              <label for="sl-think">Time between turns</label>
+              <output id="out-think" for="sl-think">45 s</output>
+            </div>
+            <input id="sl-think" type="range" min="5" max="300" step="5" value="45">
+          </div>
+          <div class="slider-row">
+            <div class="slider-head">
+              <label for="sl-tokens">Tokens per turn</label>
+              <output id="out-tokens" for="sl-tokens">2,048 tok</output>
+            </div>
+            <input id="sl-tokens" type="range" min="512" max="8192" step="512" value="2048">
+          </div>
+          <div class="toggle-row">
+            <div class="toggle-meta">
+              <span class="toggle-label">Shared system prompt</span>
+              <span id="sys-prompt-hint" class="toggle-sub">Off — every new chat starts 100% cold</span>
+            </div>
+            <div class="seg-toggle small" role="group" aria-label="Cross-user shared system prompt prefix caching">
+              <button type="button" id="sys-prompt-off" data-sys="off" aria-pressed="true" title="Every chat starts cold (0% cache hit at 1 turn)">Off</button>
+              <button type="button" id="sys-prompt-on" data-sys="on" aria-pressed="false" title="50% of chats share a 512-token app system prompt prefix across users">On</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Collapsible Study Drawer: Theoretical Math + Live Request Feed -->
+      <details id="study-drawer" class="panel-card study-drawer">
+        <summary>
+          <span>Study Material: Theoretical Math &amp; Live Log</span>
+        </summary>
+        <div class="drawer-tabs" role="tablist">
+          <button type="button" role="tab" id="tab-math" aria-selected="true">Theoretical Formulas</button>
+          <button type="button" role="tab" id="tab-log" aria-selected="false">Live Request Log</button>
+        </div>
+        <div id="pane-math" class="drawer-pane"></div>
+        <div id="pane-log" class="drawer-pane" hidden></div>
+      </details>
+    </aside>
+  </main>
+</body>
+</html>
